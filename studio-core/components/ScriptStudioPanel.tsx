@@ -18,6 +18,10 @@ import { planProductionScript } from '../lib/deepseekPlanner';
 import { PipelineError, toPipelineError } from '../lib/errors';
 import {
   ProductionScriptPipeline,
+  PIPELINE_QUEUE_DEFAULT_WAIT_MINUTES,
+  PIPELINE_QUEUE_MAX_WAIT_MINUTES,
+  PIPELINE_QUEUE_MIN_WAIT_MINUTES,
+  clampPipelineQueueWaitMinutes,
   generateSrt,
   hydratePipelineCheckpoint,
   loadPipelineCheckpoint,
@@ -27,6 +31,7 @@ import {
 
 const DEEPSEEK_STORAGE_KEY = 'deepseek_api_key';
 const CHARACTER_STORAGE_KEY = 'bezz_character_bank';
+const QUEUE_SETTINGS_STORAGE_KEY = 'bezz_pipeline_queue_settings';
 
 function readLocal(key: string): string {
   if (typeof window === 'undefined') return '';
@@ -55,6 +60,13 @@ function downloadUrl(url: string, filename: string): void {
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
+}
+
+function formatQueueDuration(milliseconds: number): string {
+  const totalSeconds = Math.max(0, Math.ceil(milliseconds / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return minutes > 0 ? `${minutes}m ${seconds}s` : `${seconds}s`;
 }
 
 function statusLabel(status: PipelineSceneCheckpoint['status']): string {
@@ -100,6 +112,9 @@ export default function ScriptStudioPanel({
   const [engineError, setEngineError] = useState<PipelineError | null>(null);
   const [checkpoint, setCheckpoint] = useState<PipelineCheckpoint | null>(null);
   const [continuity, setContinuity] = useState(false);
+  const [persistentQueue, setPersistentQueue] = useState(true);
+  const [queueWaitDraft, setQueueWaitDraft] = useState(String(PIPELINE_QUEUE_DEFAULT_WAIT_MINUTES));
+  const queueWaitMinutes = clampPipelineQueueWaitMinutes(queueWaitDraft);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [agnesDraft, setAgnesDraft] = useState('');
   const [deepSeekDraft, setDeepSeekDraft] = useState('');
@@ -120,6 +135,18 @@ export default function ScriptStudioPanel({
   useEffect(() => {
     let active = true;
     setDeepSeekKey(readLocal(DEEPSEEK_STORAGE_KEY));
+    try {
+      const storedQueue = window.localStorage.getItem(QUEUE_SETTINGS_STORAGE_KEY);
+      if (storedQueue) {
+        const value = JSON.parse(storedQueue) as { persistentQueue?: unknown; queueWaitMinutes?: unknown };
+        if (typeof value.persistentQueue === 'boolean') setPersistentQueue(value.persistentQueue);
+        if (value.queueWaitMinutes !== undefined) {
+          setQueueWaitDraft(String(clampPipelineQueueWaitMinutes(value.queueWaitMinutes)));
+        }
+      }
+    } catch {
+      // Invalid or unavailable storage keeps the safe defaults.
+    }
     const storedCharacters = readCharacters();
     if (storedCharacters.length) setCharacters(storedCharacters);
     void loadPipelineCheckpoint().then((stored) => {
@@ -154,6 +181,18 @@ export default function ScriptStudioPanel({
       // The bank remains usable for this session when storage is full/blocked.
     }
   }, [bankReady, characters]);
+
+  useEffect(() => {
+    if (!bankReady || typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem(QUEUE_SETTINGS_STORAGE_KEY, JSON.stringify({
+        persistentQueue,
+        queueWaitMinutes,
+      }));
+    } catch {
+      // Queue controls still work for this session if storage is blocked.
+    }
+  }, [bankReady, persistentQueue, queueWaitMinutes]);
 
   const applyScript = (next: ProductionScript, syncEngine = false) => {
     setScript(next);
@@ -250,6 +289,8 @@ export default function ScriptStudioPanel({
     apiKey: agnesApiKey,
     baseUrl: getAgnesBase(domain),
     continuity,
+    persistentQueue,
+    queueWaitBudgetMinutes: queueWaitMinutes,
   });
 
   const startNewRun = async () => {
@@ -290,6 +331,12 @@ export default function ScriptStudioPanel({
   const handleGenerate = () => {
     if (checkpoint?.status === 'paused') void resumeRun();
     else void startNewRun();
+  };
+
+  const handleStop = () => {
+    engineRef.current?.stop();
+    setEngineError(null);
+    setNotice('Run stopped. You can resume, retry, edit, or skip the current scene.');
   };
 
   const handleRetry = (sceneNumber: number, edited: boolean) => {
@@ -525,6 +572,38 @@ export default function ScriptStudioPanel({
             <input type="checkbox" checked={continuity} disabled={isRunning} onChange={(event) => setContinuity(event.target.checked)} className="rounded border-rule" />
             Chain each scene from the previous scene&apos;s last frame when available
           </label>
+
+          <details className="mt-4 overflow-hidden rounded-xl border border-rule bg-paper-2">
+            <summary className="cursor-pointer px-3 py-2 text-xs font-medium text-ink-2">Queue &amp; Retry Settings</summary>
+            <div className="grid gap-3 border-t border-rule p-3 sm:grid-cols-2">
+              <label className="flex items-start gap-2 text-xs text-ink-2">
+                <input
+                  type="checkbox"
+                  checked={persistentQueue}
+                  disabled={isRunning}
+                  onChange={(event) => setPersistentQueue(event.target.checked)}
+                  className="mt-0.5 rounded border-rule"
+                />
+                <span><span className="font-medium">Persistent Queue Mode</span><span className="mt-1 block text-[11px] leading-relaxed text-muted">Keep retrying busy Agnes submissions during the queue wait budget.</span></span>
+              </label>
+              <label className="text-xs text-muted">
+                Maximum queue wait (minutes)
+                <input
+                  type="number"
+                  min={PIPELINE_QUEUE_MIN_WAIT_MINUTES}
+                  max={PIPELINE_QUEUE_MAX_WAIT_MINUTES}
+                  value={queueWaitDraft}
+                  disabled={isRunning}
+                  onChange={(event) => setQueueWaitDraft(event.target.value)}
+                  onBlur={() => setQueueWaitDraft(String(queueWaitMinutes))}
+                  className="mt-1 w-full rounded-lg border border-rule bg-paper px-3 py-2 text-sm text-ink focus:border-accent/70 focus:outline-none"
+                />
+                <span className="mt-1 block text-[11px]">Choose 10–90 minutes. Default: 45.</span>
+              </label>
+              <p className="text-[11px] leading-relaxed text-muted sm:col-span-2">Only time waiting for submission acceptance counts. Rendering and polling do not consume this budget. Settings apply to the next run while a queue is active.</p>
+            </div>
+          </details>
+
           <div className="mt-4 flex flex-wrap gap-2">
             <button
               type="button"
@@ -538,6 +617,7 @@ export default function ScriptStudioPanel({
               <button type="button" onClick={() => void startNewRun()} disabled={isRunning} className="btn-secondary px-4 py-2.5 text-sm">Start New Run</button>
             )}
             {isRunning && <button type="button" onClick={() => engineRef.current?.pause()} className="btn-secondary px-4 py-2.5 text-sm">Pause Queue</button>}
+            {isRunning && <button type="button" onClick={handleStop} className="btn-secondary px-4 py-2.5 text-sm text-danger">Stop Run</button>}
           </div>
           {!agnesApiKey && <p className="mt-2 text-xs text-warning">An Agnes API key is required before generation. Open Studio settings to add one.</p>}
         </section>
@@ -567,9 +647,27 @@ export default function ScriptStudioPanel({
             <span className={`badge-mono ${checkpoint.status === 'completed' ? 'text-success' : checkpoint.status === 'paused' ? 'text-warning' : 'text-accent'}`}>{checkpoint.status}</span>
           </div>
 
+          {isRunning && !checkpoint.retry && (
+            <p role="status" className="text-xs text-muted">Queue status: active · scenes are processed sequentially; rendering time is tracked separately from queue wait.</p>
+          )}
+
           {checkpoint.retry && (
             <div role="status" className="rounded-xl border border-warning/30 bg-warning/10 p-3 text-sm text-warning">
-              {checkpoint.retry.code === 'RATE_LIMIT' ? 'Rate limited by Agnes API.' : 'Network interrupted.'} Retrying Scene {checkpoint.retry.sceneNumber} in {checkpoint.retry.remainingSeconds}s (Attempt {checkpoint.retry.attempt}/{checkpoint.retry.maxAttempts})…
+              {checkpoint.retry.phase ? (
+                <div className="space-y-1">
+                  <p className="font-medium">Persistent queue active · Scene {checkpoint.retry.sceneNumber}</p>
+                  <p>Burst attempt {checkpoint.retry.burstAttempt || 0} of {checkpoint.retry.burstAttemptLimit || checkpoint.retry.maxAttempts}</p>
+                  <p>
+                    {checkpoint.retry.phase === 'cooldown'
+                      ? `Cooldown — next burst in ${checkpoint.retry.remainingSeconds}s.`
+                      : `Next submission attempt in ${checkpoint.retry.remainingSeconds}s.`}
+                  </p>
+                  <p>Queue wait: {formatQueueDuration(checkpoint.retry.elapsedWaitMs || 0)} / Total budget: {formatQueueDuration(checkpoint.retry.waitBudgetMs || 0)}</p>
+                  <p>Remaining queue budget: {formatQueueDuration(checkpoint.retry.remainingWaitMs || 0)}</p>
+                </div>
+              ) : (
+                <p>{checkpoint.retry.code === 'RATE_LIMIT' ? 'Rate limited by Agnes API.' : 'Network interrupted.'} Retrying Scene {checkpoint.retry.sceneNumber} in {checkpoint.retry.remainingSeconds}s (Attempt {checkpoint.retry.attempt}/{checkpoint.retry.maxAttempts})…</p>
+              )}
             </div>
           )}
 
