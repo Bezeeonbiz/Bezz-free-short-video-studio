@@ -28,10 +28,18 @@ describe('pipeline error classification', () => {
     expect(stitchedDownload.code).toBe('NETWORK_ERROR');
   });
 
-  it('preserves FFmpeg diagnostics without attaching them to a scene', () => {
+  it('preserves FFmpeg diagnostics with structured context and a trailing stack', () => {
     const error = new PipelineError('FFMPEG_STITCH_ERROR', 'Could not stitch', 'ffmpeg exited 1');
     const restored = toPipelineError(serializePipelineError(error), 5);
     expect(restored.code).toBe('FFMPEG_STITCH_ERROR');
-    expect(restored.technicalDetail).toBe('ffmpeg exited 1');
+    expect(restored.technicalDetail).toContain('ffmpeg exited 1');
+    expect(restored.technicalDetail).toContain('Timestamp:');
+    expect(restored.technicalDetail).toContain('HTTP Status:');
+    expect(restored.technicalDetail).toContain('Request Endpoint:');
+    expect(restored.technicalDetail).toContain('Model:');
+    expect(restored.technicalDetail).toContain('Raw API Response Body:');
+    expect(restored.technicalDetail.lastIndexOf('Error Stack:')).toBeGreaterThan(
+      restored.technicalDetail.indexOf('ffmpeg exited 1'),
+    );
   });
 });

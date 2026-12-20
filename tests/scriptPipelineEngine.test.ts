@@ -93,7 +93,7 @@ describe('ProductionScriptPipeline engine', () => {
       .mockRejectedValueOnce(Object.assign(new Error('rate limited'), { status: 429, code: 'rate_limited' }))
       .mockResolvedValueOnce({ videoId: 'task-retry' });
     const engine = new ProductionScriptPipeline();
-    await engine.start(oneSceneScript(), { ...options(), maxAttempts: 2 });
+    await engine.start(oneSceneScript(), { ...options(), maxAttempts: 2, persistentQueue: false });
     expect(submitMock).toHaveBeenCalledTimes(2);
     expect(engine.getCheckpoint()?.status).toBe('completed');
     expect(engine.getCheckpoint()?.logs.some((entry) => entry.message.includes('retrying in'))).toBe(true);

@@ -8,12 +8,19 @@ import { MAX_POLL_TIME, POLL_INTERVAL } from '../types';
 import {
   PipelineError,
   deserializePipelineError,
+  getPipelineErrorStatus,
   isRetryablePipelineCode,
   serializePipelineError,
   toPipelineError,
   type PipelineErrorCode,
+  type PipelineErrorDiagnostics,
   type SerializedPipelineError,
 } from './errors';
+import {
+  FAST_RETRY_DEFAULT_MINUTES,
+  FAST_RETRY_DEFAULT_PER_MINUTE,
+  fastRetryIntervalMs,
+} from './fast-retry';
 import { DEFAULT_STUDIO_VIDEO_MODEL, type StudioVideoModelId } from './video-models';
 import { DEFAULT_AGNES_DOMAIN, getAgnesBase } from './api-domains';
 import {
@@ -44,6 +51,8 @@ export type PipelineSceneStatus =
   | 'failed'
   | 'skipped';
 
+export type PipelineQueuePhase = 'burst' | 'cooldown';
+
 export interface PipelineRetryState {
   sceneNumber: number;
   attempt: number;
@@ -52,6 +61,16 @@ export interface PipelineRetryState {
   totalSeconds: number;
   code?: PipelineErrorCode;
   userMessage?: string;
+  /** Persistent queue telemetry; absent for legacy/network retries. */
+  phase?: PipelineQueuePhase;
+  burstAttempt?: number;
+  burstAttemptLimit?: number;
+  elapsedWaitMs?: number;
+  waitBudgetMs?: number;
+  remainingWaitMs?: number;
+  httpStatus?: number;
+  endpoint?: string;
+  model?: string;
 }
 
 export interface PipelineLogEntry {
@@ -74,6 +93,8 @@ export interface PipelineSceneCheckpoint {
   startedAt?: number;
   updatedAt: number;
   attempts: number;
+  /** Accumulated queue-submission wait, excluding rendering time. */
+  queueWaitedMs?: number;
   progress?: number;
   error?: SerializedPipelineError;
 }
@@ -106,6 +127,14 @@ export interface PipelineRunOptions {
   maxPollTimeMs?: number;
   maxAttempts?: number;
   retryBaseDelayMs?: number;
+  /** Persistent 429/503 submission queue. Defaults on; false restores bounded retries. */
+  persistentQueue?: boolean;
+  queueWaitBudgetMinutes?: number;
+  /** Advanced timing overrides are useful for deterministic tests. */
+  queueWaitBudgetMs?: number;
+  queueBurstWindowMs?: number;
+  queueCooldownMs?: number;
+  queueBurstIntervalMs?: number;
 }
 
 export interface PipelineEngineCallbacks {
@@ -119,6 +148,32 @@ const LOCAL_STORAGE_KEY = 'bezz_production_script_checkpoint';
 const DEFAULT_RETRY_DELAY = 15_000;
 const MAX_LOG_ENTRIES = 500;
 
+export const PIPELINE_QUEUE_DEFAULT_WAIT_MINUTES = 45;
+export const PIPELINE_QUEUE_MIN_WAIT_MINUTES = 10;
+export const PIPELINE_QUEUE_MAX_WAIT_MINUTES = 90;
+export const PIPELINE_QUEUE_BURST_WINDOW_MS = FAST_RETRY_DEFAULT_MINUTES * 60_000;
+export const PIPELINE_QUEUE_COOLDOWN_MS = 2 * 60_000;
+export const PIPELINE_QUEUE_BURST_INTERVAL_MS = fastRetryIntervalMs(FAST_RETRY_DEFAULT_PER_MINUTE);
+
+interface PipelineQueueSession {
+  sceneNumber: number;
+  generation: number;
+  signal?: AbortSignal;
+  startedAt: number;
+  phaseStartedAt: number;
+  phase: PipelineQueuePhase;
+  burstAttempt: number;
+  accumulatedMs: number;
+  lastError: PipelineError | null;
+}
+
+interface PipelineQueueConfig {
+  budgetMs: number;
+  burstWindowMs: number;
+  cooldownMs: number;
+  intervalMs: number;
+}
+
 function makeId(prefix: string): string {
   const random = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   return `${prefix}-${random}`;
@@ -126,6 +181,23 @@ function makeId(prefix: string): string {
 
 function now(): number {
   return Date.now();
+}
+
+export function clampPipelineQueueWaitMinutes(value: unknown): number {
+  const fallback = PIPELINE_QUEUE_DEFAULT_WAIT_MINUTES;
+  if (value === null || value === undefined || value === '') return fallback;
+  const parsed = typeof value === 'number' ? value : Number(value);
+  const minutes = Number.isFinite(parsed) ? Math.round(parsed) : fallback;
+  return Math.min(
+    PIPELINE_QUEUE_MAX_WAIT_MINUTES,
+    Math.max(PIPELINE_QUEUE_MIN_WAIT_MINUTES, minutes),
+  );
+}
+
+function positiveMs(value: unknown, fallback: number): number {
+  if (value === undefined || value === null || value === '') return fallback;
+  const parsed = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(parsed) ? Math.max(1, parsed) : fallback;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -458,6 +530,7 @@ export class ProductionScriptPipeline {
   private completedNotified = false;
   private storageWarningShown = false;
   private persistChain: Promise<void> = Promise.resolve();
+  private queueSession: PipelineQueueSession | null = null;
 
   constructor(callbacks: PipelineEngineCallbacks = {}) {
     this.callbacks = callbacks;
@@ -535,6 +608,7 @@ export class ProductionScriptPipeline {
 
   private abortCurrent(): void {
     this.manualPause = true;
+    if (this.queueSession) this.finalizeQueueSession();
     this.abortController?.abort();
     this.abortController = null;
     this.generation += 1;
@@ -650,19 +724,32 @@ export class ProductionScriptPipeline {
   }
 
   pause(): void {
+    this.pauseRun('Pipeline paused. Completed scenes and task IDs were checkpointed.');
+  }
+
+  /** Cancel retries and waits without turning a deliberate Stop Run into an error. */
+  stop(): void {
+    this.pauseRun('Run stopped by user. Completed scenes and task IDs were checkpointed.');
+  }
+
+  private pauseRun(message: string): void {
     if (!this.checkpoint) return;
     this.manualPause = true;
+    if (this.queueSession) this.finalizeQueueSession();
     this.abortController?.abort();
     this.abortController = null;
     this.generation += 1;
     this.running = false;
+    this.queueSession = null;
     this.checkpoint.status = 'paused';
     this.checkpoint.retry = undefined;
+    this.checkpoint.error = undefined;
     const state = this.checkpoint.scenes.find((item) => item.sceneNumber === this.checkpoint?.currentScene);
     if (state && ['submitting', 'polling', 'retry_wait', 'downloading'].includes(state.status)) {
       state.status = state.taskId ? 'polling' : 'pending';
+      state.error = undefined;
     }
-    this.log('Pipeline paused. Completed scenes and task IDs were checkpointed.', 'warn');
+    this.log(message, 'warn');
     void this.persist();
     this.emit();
   }
@@ -695,6 +782,7 @@ export class ProductionScriptPipeline {
       videoUrl: undefined,
       startedAt: undefined,
       attempts: 0,
+      queueWaitedMs: 0,
       progress: undefined,
       error: undefined,
       updatedAt: now(),
@@ -871,7 +959,7 @@ export class ProductionScriptPipeline {
       this.options!.model || DEFAULT_STUDIO_VIDEO_MODEL,
       this.options!.baseUrl || getAgnesBase(DEFAULT_AGNES_DOMAIN),
       submissionOptions,
-    ));
+    ), this.apiDiagnostics('POST /v1/videos'), true);
     if (generation !== this.generation || signal.aborted) throw abortError();
     state.taskId = videoId;
     state.status = 'polling';
@@ -959,24 +1047,331 @@ export class ProductionScriptPipeline {
     }
   }
 
+  private persistentQueueEnabled(): boolean {
+    return this.options?.persistentQueue ?? true;
+  }
+
+  private apiDiagnostics(endpoint: string): PipelineErrorDiagnostics {
+    return {
+      endpoint,
+      model: this.options?.model || DEFAULT_STUDIO_VIDEO_MODEL,
+    };
+  }
+
+  private queueConfig(): PipelineQueueConfig {
+    const minutes = clampPipelineQueueWaitMinutes(this.options?.queueWaitBudgetMinutes);
+    return {
+      budgetMs: positiveMs(this.options?.queueWaitBudgetMs, minutes * 60_000),
+      burstWindowMs: positiveMs(this.options?.queueBurstWindowMs, PIPELINE_QUEUE_BURST_WINDOW_MS),
+      cooldownMs: positiveMs(this.options?.queueCooldownMs, PIPELINE_QUEUE_COOLDOWN_MS),
+      intervalMs: positiveMs(this.options?.queueBurstIntervalMs, PIPELINE_QUEUE_BURST_INTERVAL_MS),
+    };
+  }
+
+  private queueElapsed(session: PipelineQueueSession): number {
+    return session.accumulatedMs + Math.max(0, now() - session.startedAt);
+  }
+
+  private finalizeQueueSession(reset = false): void {
+    const session = this.queueSession;
+    if (!session) return;
+    if (session.generation !== this.generation) {
+      if (this.queueSession === session) this.queueSession = null;
+      return;
+    }
+    try {
+      const state = this.sceneState(session.sceneNumber);
+      state.queueWaitedMs = reset ? 0 : this.queueElapsed(session);
+    } catch {
+      // The checkpoint may have been replaced by a newer run.
+    }
+    if (this.checkpoint?.retry?.sceneNumber === session.sceneNumber) {
+      this.checkpoint.retry = undefined;
+    }
+    this.queueSession = null;
+  }
+
+  private queueBudgetError(
+    session: PipelineQueueSession,
+    config: PipelineQueueConfig,
+  ): PipelineError {
+    const lastError = session.lastError;
+    const minutes = Math.round(config.budgetMs / 60_000);
+    return new PipelineError(
+      'RATE_LIMIT',
+      `Queue wait budget of ${minutes} minute${minutes === 1 ? '' : 's'} exhausted for scene ${session.sceneNumber}. Retry or skip the scene.`,
+      lastError?.technicalDetail || 'The Agnes queue remained busy for the entire wait budget.',
+      {
+        sceneNumber: session.sceneNumber,
+        retryable: false,
+        cause: lastError || undefined,
+        httpStatus: lastError?.httpStatus,
+        endpoint: lastError?.endpoint,
+        model: lastError?.model,
+        rawResponseBody: lastError?.rawResponseBody,
+        timestamp: new Date().toISOString(),
+        stack: lastError?.stack,
+        formatted: Boolean(lastError),
+      },
+    );
+  }
+
+  private isQueueBusyError(error: unknown, pipelineError: PipelineError): boolean {
+    const status = getPipelineErrorStatus(error) ?? pipelineError.httpStatus;
+    if (status !== 429 && status !== 503) return false;
+    if (!pipelineError.retryable) return false;
+    const code = isRecord(error) && typeof error.code === 'string' ? error.code.toLowerCase() : '';
+    return !(
+      code === 'bad_request'
+      || code === 'invalid_model'
+      || code === 'invalid_payload'
+      || code.includes('payload')
+      || code.includes('model')
+      || code.includes('content')
+      || code.includes('sensitive')
+      || code.includes('inappropriate')
+      || code.includes('filter')
+      || code.includes('moderation')
+      || code.includes('safety')
+      || code.includes('policy')
+    );
+  }
+
+  private updateQueueTelemetry(
+    session: PipelineQueueSession,
+    config: PipelineQueueConfig,
+    remainingMs: number,
+    totalMs: number,
+  ): void {
+    if (!this.checkpoint) return;
+    const state = this.sceneState(session.sceneNumber);
+    const elapsed = this.queueElapsed(session);
+    const attemptLimit = Math.max(1, Math.ceil(config.burstWindowMs / config.intervalMs));
+    state.queueWaitedMs = elapsed;
+    state.status = 'retry_wait';
+    state.updatedAt = now();
+    this.checkpoint.retry = {
+      sceneNumber: session.sceneNumber,
+      attempt: Math.max(1, session.burstAttempt),
+      maxAttempts: attemptLimit,
+      remainingSeconds: Math.max(0, Math.ceil(remainingMs / 1000)),
+      totalSeconds: Math.max(0, Math.ceil(totalMs / 1000)),
+      code: session.lastError?.code || 'RATE_LIMIT',
+      userMessage: session.lastError?.userMessage,
+      phase: session.phase,
+      burstAttempt: session.burstAttempt,
+      burstAttemptLimit: attemptLimit,
+      elapsedWaitMs: elapsed,
+      waitBudgetMs: config.budgetMs,
+      remainingWaitMs: Math.max(0, config.budgetMs - elapsed),
+      httpStatus: session.lastError?.httpStatus,
+      endpoint: session.lastError?.endpoint,
+      model: session.lastError?.model,
+    };
+    this.emit();
+  }
+
+  private waitForQueuePhase(
+    session: PipelineQueueSession,
+    config: PipelineQueueConfig,
+    delayMs: number,
+    totalMs: number = delayMs,
+  ): Promise<void> {
+    if (!this.checkpoint) return Promise.reject(new Error('No active checkpoint'));
+    const signal = session.signal;
+    if (session.generation !== this.generation || signal?.aborted) {
+      return Promise.reject(abortError());
+    }
+    const started = now();
+    this.updateQueueTelemetry(session, config, delayMs, totalMs);
+    return new Promise((resolve, reject) => {
+      let interval: ReturnType<typeof setInterval> | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = () => {
+        if (interval) clearInterval(interval);
+        if (timer) clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(abortError());
+      };
+      interval = setInterval(() => {
+        if (session.generation !== this.generation || signal?.aborted || this.queueSession !== session) {
+          onAbort();
+          return;
+        }
+        if (!this.checkpoint) return;
+        const elapsed = this.queueElapsed(session);
+        const phaseRemaining = session.phase === 'burst'
+          ? config.burstWindowMs - (now() - session.phaseStartedAt)
+          : config.cooldownMs - (now() - session.phaseStartedAt);
+        const remaining = Math.max(0, Math.min(
+          delayMs - (now() - started),
+          phaseRemaining,
+          config.budgetMs - elapsed,
+        ));
+        this.updateQueueTelemetry(session, config, remaining, totalMs);
+      }, 1000);
+      timer = setTimeout(() => {
+        cleanup();
+        if (session.generation !== this.generation || signal?.aborted) reject(abortError());
+        else resolve();
+      }, delayMs);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+    });
+  }
+
+  private async withPersistentQueueRetries<T>(
+    sceneNumber: number,
+    operation: () => Promise<T>,
+    context: PipelineErrorDiagnostics,
+  ): Promise<T> {
+    if (!this.checkpoint || !this.options) throw new Error('Pipeline is not initialized');
+    const config = this.queueConfig();
+    const state = this.sceneState(sceneNumber);
+    const session: PipelineQueueSession = {
+      sceneNumber,
+      generation: this.generation,
+      signal: this.abortController?.signal,
+      startedAt: now(),
+      phaseStartedAt: now(),
+      phase: 'burst',
+      burstAttempt: 0,
+      accumulatedMs: state.queueWaitedMs || 0,
+      lastError: null,
+    };
+    this.queueSession = session;
+    let legacyAttempt = 1;
+    const maxAttempts = this.options.maxAttempts || 3;
+    void this.persist();
+
+    try {
+      for (;;) {
+        const signal = session.signal;
+        if (session.generation !== this.generation || signal?.aborted) throw abortError();
+        const elapsed = this.queueElapsed(session);
+        if (elapsed >= config.budgetMs) throw this.queueBudgetError(session, config);
+
+        if (session.phase === 'cooldown') {
+          const cooldownRemaining = config.cooldownMs - (now() - session.phaseStartedAt);
+          if (cooldownRemaining <= 0) {
+            session.phase = 'burst';
+            session.phaseStartedAt = now();
+            session.burstAttempt = 0;
+            void this.persist();
+            continue;
+          }
+          const budgetRemaining = Math.max(0, config.budgetMs - this.queueElapsed(session));
+          const delay = Math.max(1, Math.min(cooldownRemaining, budgetRemaining));
+          await this.waitForQueuePhase(session, config, delay, cooldownRemaining);
+          continue;
+        }
+
+        if (now() - session.phaseStartedAt >= config.burstWindowMs) {
+          session.phase = 'cooldown';
+          session.phaseStartedAt = now();
+          void this.persist();
+          continue;
+        }
+
+        session.burstAttempt += 1;
+        state.attempts += 1;
+        state.status = 'submitting';
+        state.error = undefined;
+        state.updatedAt = now();
+        if (this.checkpoint.retry?.sceneNumber === sceneNumber) this.checkpoint.retry = undefined;
+        this.emit();
+
+        try {
+          const result = await operation();
+          if (session.generation !== this.generation || signal?.aborted) throw abortError();
+          state.queueWaitedMs = 0;
+          this.queueSession = null;
+          if (this.checkpoint.retry?.sceneNumber === sceneNumber) this.checkpoint.retry = undefined;
+          this.emit();
+          return result;
+        } catch (error) {
+          if (isAbortError(error) || signal?.aborted || session.generation !== this.generation) throw abortError();
+          const pipelineError = toPipelineError(error, sceneNumber, 'AGNES_TASK_FAILED', context);
+          session.lastError = pipelineError;
+
+          if (!this.isQueueBusyError(error, pipelineError)) {
+            // Preserve the existing bounded retry behavior for transient
+            // network failures; only busy HTTP responses enter the long queue.
+            if (!isRetryablePipelineCode(pipelineError.code) || legacyAttempt >= maxAttempts) {
+              throw pipelineError;
+            }
+            legacyAttempt += 1;
+            const delay = (this.options.retryBaseDelayMs ?? DEFAULT_RETRY_DELAY)
+              * (2 ** (legacyAttempt - 2));
+            this.log(
+              `${pipelineError.code} at scene ${sceneNumber}; retrying in ${Math.ceil(delay / 1000)}s (attempt ${legacyAttempt + 1}/${maxAttempts}).`,
+              'warn',
+              sceneNumber,
+              pipelineError.technicalDetail,
+            );
+            await this.waitForRetry(sceneNumber, legacyAttempt + 1, maxAttempts, delay, pipelineError);
+            continue;
+          }
+
+          const elapsedNow = this.queueElapsed(session);
+          if (elapsedNow >= config.budgetMs) throw this.queueBudgetError(session, config);
+          const status = pipelineError.httpStatus || getPipelineErrorStatus(error);
+          this.log(
+            `Queue busy (HTTP ${status || 'unknown'}) at scene ${sceneNumber}; burst attempt ${session.burstAttempt}.`,
+            'warn',
+            sceneNumber,
+            pipelineError.technicalDetail,
+          );
+          const burstRemaining = config.burstWindowMs - (now() - session.phaseStartedAt);
+          if (burstRemaining <= 0) {
+            session.phase = 'cooldown';
+            session.phaseStartedAt = now();
+            void this.persist();
+            continue;
+          }
+          const delay = Math.max(1, Math.min(
+            config.intervalMs,
+            burstRemaining,
+            config.budgetMs - elapsedNow,
+          ));
+          await this.waitForQueuePhase(session, config, delay, delay);
+        }
+      }
+    } finally {
+      if (this.queueSession === session) this.finalizeQueueSession();
+    }
+  }
+
   private async withRetries<T>(
     sceneNumber: number,
     operation: () => Promise<T>,
+    context: PipelineErrorDiagnostics = {},
+    queueSubmission = false,
   ): Promise<T> {
     if (!this.checkpoint || !this.options) throw new Error('Pipeline is not initialized');
+    if (queueSubmission && this.persistentQueueEnabled()) {
+      return this.withPersistentQueueRetries(sceneNumber, operation, context);
+    }
+    const generation = this.generation;
+    const signal = this.abortController?.signal;
     const maxAttempts = this.options.maxAttempts || 3;
     let lastError: PipelineError | null = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (generation !== this.generation || signal?.aborted) throw abortError();
       try {
         const result = await operation();
+        if (generation !== this.generation || signal?.aborted) throw abortError();
         if (this.checkpoint.retry?.sceneNumber === sceneNumber) {
           this.checkpoint.retry = undefined;
           this.emit();
         }
         return result;
       } catch (error) {
-        if (isAbortError(error) || this.abortController?.signal.aborted) throw abortError();
-        const pipelineError = toPipelineError(error, sceneNumber);
+        if (isAbortError(error) || signal?.aborted || generation !== this.generation) throw abortError();
+        const pipelineError = toPipelineError(error, sceneNumber, 'AGNES_TASK_FAILED', context);
         lastError = pipelineError;
         const state = this.sceneState(sceneNumber);
         state.attempts = attempt;
@@ -1004,6 +1399,9 @@ export class ProductionScriptPipeline {
     error: PipelineError,
   ): Promise<void> {
     if (!this.checkpoint) return Promise.reject(new Error('No active checkpoint'));
+    const generation = this.generation;
+    const signal = this.abortController?.signal;
+    if (generation !== this.generation || signal?.aborted) return Promise.reject(abortError());
     const state = this.sceneState(sceneNumber);
     state.status = 'retry_wait';
     const started = Date.now();
@@ -1019,13 +1417,13 @@ export class ProductionScriptPipeline {
     this.emit();
     void this.persist();
     return new Promise((resolve, reject) => {
-      const signal = this.abortController?.signal;
       let interval: ReturnType<typeof setInterval> | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const cleanup = () => {
         if (interval) clearInterval(interval);
         if (timer) clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
+        if (generation !== this.generation) return;
         if (this.checkpoint?.retry?.sceneNumber === sceneNumber) this.checkpoint.retry = undefined;
         state.status = state.taskId ? 'polling' : 'pending';
         this.emit();
@@ -1036,6 +1434,10 @@ export class ProductionScriptPipeline {
         reject(abortError());
       };
       interval = setInterval(() => {
+        if (generation !== this.generation || signal?.aborted) {
+          onAbort();
+          return;
+        }
         if (!this.checkpoint) return;
         const remaining = Math.max(0, Math.ceil((delayMs - (Date.now() - started)) / 1000));
         this.checkpoint.retry = {
@@ -1051,7 +1453,8 @@ export class ProductionScriptPipeline {
       }, 1000);
       timer = setTimeout(() => {
         cleanup();
-        resolve();
+        if (generation !== this.generation || signal?.aborted) reject(abortError());
+        else resolve();
       }, delayMs);
       signal?.addEventListener('abort', onAbort, { once: true });
       if (signal?.aborted) onAbort();
@@ -1062,13 +1465,19 @@ export class ProductionScriptPipeline {
     if (!this.checkpoint || !this.options) return;
     const scene = this.checkpoint.script.scenes[index];
     const state = this.sceneState(scene.scene_number);
-    if (!state.taskId) throw new PipelineError('AGNES_TASK_FAILED', `Scene ${scene.scene_number} has no task ID.`, '', { sceneNumber: scene.scene_number });
+    if (!state.taskId) throw new PipelineError(
+      'AGNES_TASK_FAILED',
+      `Scene ${scene.scene_number} has no task ID.`,
+      '',
+      { sceneNumber: scene.scene_number, ...this.apiDiagnostics('GET /agnesapi') },
+    );
     const startedAt = state.startedAt || now();
     state.startedAt = startedAt;
     const basePollDelay = Math.max(1, this.options.pollIntervalMs ?? POLL_INTERVAL);
     const maxPollDelay = basePollDelay * 8;
     let pollDelay = basePollDelay;
     let previousProgress = state.progress;
+    let lastPollDiagnostics: PipelineErrorDiagnostics = this.apiDiagnostics('GET /agnesapi');
 
     for (;;) {
       if (signal.aborted || generation !== this.generation) throw abortError();
@@ -1077,7 +1486,7 @@ export class ProductionScriptPipeline {
           'AGNES_TASK_FAILED',
           `Scene ${scene.scene_number} polling timed out. Retry the scene or skip it.`,
           `task_id=${state.taskId}`,
-          { sceneNumber: scene.scene_number, retryable: false },
+          { sceneNumber: scene.scene_number, retryable: false, ...lastPollDiagnostics },
         );
       }
       const result = await this.withRetries(scene.scene_number, () => checkVideoStatus(
@@ -1088,8 +1497,13 @@ export class ProductionScriptPipeline {
         '',
         signal,
         true,
-      ));
+      ), this.apiDiagnostics('GET /agnesapi'));
       if (generation !== this.generation || signal.aborted) throw abortError();
+      lastPollDiagnostics = {
+        ...this.apiDiagnostics('GET /agnesapi'),
+        ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
+        ...(result.rawBody !== undefined ? { rawResponseBody: result.rawBody } : {}),
+      };
       state.status = 'polling';
       if (result.progress !== previousProgress) pollDelay = basePollDelay;
       previousProgress = result.progress;
@@ -1103,7 +1517,7 @@ export class ProductionScriptPipeline {
           'AGNES_TASK_FAILED',
           `Agnes reported that scene ${scene.scene_number} failed.`,
           `task_id=${state.taskId}; status=${result.status}`,
-          { sceneNumber: scene.scene_number, retryable: false },
+          { sceneNumber: scene.scene_number, retryable: false, ...lastPollDiagnostics },
         );
       }
       if (result.status === 'completed') {
@@ -1112,7 +1526,7 @@ export class ProductionScriptPipeline {
             'AGNES_TASK_FAILED',
             `Scene ${scene.scene_number} completed without a video URL.`,
             `task_id=${state.taskId}`,
-            { sceneNumber: scene.scene_number, retryable: false },
+            { sceneNumber: scene.scene_number, retryable: false, ...lastPollDiagnostics },
           );
         }
         state.remoteVideoUrl = result.videoUrl;
@@ -1138,7 +1552,11 @@ export class ProductionScriptPipeline {
     this.log(`Scene ${sceneNumber}: downloading through /api/video-download proxy.`, 'info', sceneNumber);
     this.emit();
     await this.persist();
-    const blob = await this.withRetries(sceneNumber, () => downloadVideoBlob(remoteUrl, signal));
+    const blob = await this.withRetries(
+      sceneNumber,
+      () => downloadVideoBlob(remoteUrl, signal),
+      this.apiDiagnostics(`GET ${remoteUrl}`),
+    );
     if (generation !== this.generation || signal.aborted) throw abortError();
     if (state.videoUrl && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(state.videoUrl);
     state.blob = blob;

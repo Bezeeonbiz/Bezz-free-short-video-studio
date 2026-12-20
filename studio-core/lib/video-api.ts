@@ -32,15 +32,41 @@ import {
 const VIDEO_SUBMIT_PATH = '/v1/videos';
 const VIDEO_STATUS_PATH = '/agnesapi';
 
+export interface VideoApiErrorDiagnostics {
+  /** Method and path, for example `POST /v1/videos`. */
+  endpoint?: string;
+  model?: string;
+  /** Exact response text, before JSON parsing. */
+  rawBody?: string;
+  rawResponseBody?: string;
+  timestamp?: string;
+}
+
 /** Video API 自定义错误 */
 export class VideoApiError extends Error {
   code: string;
   /** HTTP 状态码（网络错误时为 0） */
   status: number;
-  constructor(code: string, message: string, status = 0) {
+  endpoint?: string;
+  model?: string;
+  rawBody: string;
+  rawResponseBody: string;
+  timestamp: string;
+
+  constructor(
+    code: string,
+    message: string,
+    status = 0,
+    diagnostics: VideoApiErrorDiagnostics = {},
+  ) {
     super(message);
     this.code = code;
     this.status = status;
+    this.endpoint = diagnostics.endpoint;
+    this.model = diagnostics.model;
+    this.rawBody = diagnostics.rawBody ?? diagnostics.rawResponseBody ?? '';
+    this.rawResponseBody = this.rawBody;
+    this.timestamp = diagnostics.timestamp ?? new Date().toISOString();
     this.name = 'VideoApiError';
   }
 }
@@ -86,6 +112,8 @@ async function submitOnce(
     lastFrame: options.lastFrame,
     lane: paid ? 'infistar' : 'agnes',
   });
+  const endpoint = `POST ${VIDEO_SUBMIT_PATH}`;
+  const diagnostics: VideoApiErrorDiagnostics = { endpoint, model };
   const init: RequestInit = {
     method: 'POST',
     headers: {
@@ -102,27 +130,48 @@ async function submitOnce(
       ? fetch(`${infistarBase()}${VIDEO_SUBMIT_PATH}`, init)
       : fetchWithDomainFailback(VIDEO_SUBMIT_PATH, init, base));
   } catch {
-    if (options.signal?.aborted) throw new VideoApiError('aborted', 'Cancelled');
+    if (options.signal?.aborted) {
+      throw new VideoApiError('aborted', 'Cancelled', 0, diagnostics);
+    }
     const code = classifyTransportFailure(browserOnline());
-    throw new VideoApiError(code, code);
+    throw new VideoApiError(code, code, 0, diagnostics);
   }
 
+  // Read text first so the exact upstream body survives both JSON and
+  // non-JSON failures. Response bodies are single-use streams.
+  let rawBody = '';
+  try {
+    rawBody = await resp.text();
+  } catch {
+    if (resp.ok) {
+      throw new VideoApiError('bad_response', 'Response body could not be read', resp.status, diagnostics);
+    }
+  }
+  if (resp.ok && !rawBody.trim()) {
+    throw new VideoApiError('bad_response', 'Response was not JSON', resp.status, { ...diagnostics, rawBody });
+  }
   let data: any;
   try {
-    data = await resp.json();
+    data = rawBody.trim() ? JSON.parse(rawBody) : null;
   } catch {
-    if (resp.ok) throw new VideoApiError('bad_response', 'Response was not JSON', resp.status);
-    const failure = classifySubmitStatus(resp.status, {});
-    throw new VideoApiError(failure.code, failure.detail || `HTTP ${resp.status}`, resp.status);
+    if (resp.ok) {
+      throw new VideoApiError('bad_response', 'Response was not JSON', resp.status, { ...diagnostics, rawBody });
+    }
+    data = rawBody;
   }
 
   if (!resp.ok) {
     const failure = classifySubmitStatus(resp.status, data);
-    throw new VideoApiError(failure.code, failure.detail || `HTTP ${resp.status}`, resp.status);
+    throw new VideoApiError(
+      failure.code,
+      failure.detail || `HTTP ${resp.status}`,
+      resp.status,
+      { ...diagnostics, rawBody },
+    );
   }
   const videoId = data?.video_id || data?.task_id || data?.id;
   if (!videoId) {
-    throw new VideoApiError('no_video_id', 'No video_id returned', resp.status);
+    throw new VideoApiError('no_video_id', 'No video_id returned', resp.status, { ...diagnostics, rawBody });
   }
   return { videoId: String(videoId) };
 }
@@ -161,7 +210,12 @@ export async function submitVideoWithRetry(
   let retries = 0;
 
   const attemptOnce = async (): Promise<{ videoId: string }> => {
-    if (signal?.aborted) throw new VideoApiError('aborted', 'Cancelled');
+    if (signal?.aborted) {
+      throw new VideoApiError('aborted', 'Cancelled', 0, {
+        endpoint: `POST ${VIDEO_SUBMIT_PATH}`,
+        model,
+      });
+    }
     try {
       return await submitOnce(apiKey, prompt, ratio, duration, model, base, {
         lane,
@@ -175,12 +229,24 @@ export async function submitVideoWithRetry(
       if (!isBusyRailError(e)) throw e;
       const decision = noteBusyAndDecide(run, loadFastRetrySettings());
       if (decision.mode === 'exhausted') {
-        throw new VideoApiError('queue_full', e.message, e.status);
+        throw new VideoApiError('queue_full', e.message, e.status, {
+          endpoint: e.endpoint,
+          model: e.model,
+          rawBody: e.rawBody,
+          timestamp: e.timestamp,
+        });
       }
       retries += 1;
       onAttempt?.(retries, decision.intervalMs);
       const ok = await sleep(decision.intervalMs, signal);
-      if (!ok) throw new VideoApiError('aborted', 'Cancelled');
+      if (!ok) {
+        throw new VideoApiError('aborted', 'Cancelled', 0, {
+          endpoint: e.endpoint,
+          model: e.model,
+          rawBody: e.rawBody,
+          timestamp: e.timestamp,
+        });
+      }
       return attemptOnce();
     }
   };
@@ -205,6 +271,9 @@ export async function checkVideoStatus(
   status: string;
   progress: number;
   videoUrl: string | null;
+  /** Raw response metadata for pipeline diagnostics; optional for test mocks. */
+  httpStatus?: number;
+  rawBody?: string;
 }> {
   const modelParam = `&model_name=${encodeURIComponent(model)}`;
   // v8.4：付费档只有 REST 端点（GET /v1/videos/{id}），免费档走 Agnes 老网关
@@ -214,6 +283,7 @@ export async function checkVideoStatus(
   const statusPath = paid
     ? `/v1/videos/${encodeURIComponent(videoId)}`
     : `${VIDEO_STATUS_PATH}?video_id=${encodeURIComponent(videoId)}${modelParam}`;
+  const diagnostics: VideoApiErrorDiagnostics = { endpoint: `GET ${statusPath}`, model };
   let resp: Response;
   try {
     resp = await (paid
@@ -227,20 +297,31 @@ export async function checkVideoStatus(
         base,
       ));
   } catch {
-    if (signal?.aborted) throw new VideoApiError('aborted', 'Cancelled');
+    if (signal?.aborted) throw new VideoApiError('aborted', 'Cancelled', 0, diagnostics);
     const code = classifyTransportFailure(browserOnline());
-    throw new VideoApiError(code, code);
+    throw new VideoApiError(code, code, 0, diagnostics);
   }
 
+  let rawBody = '';
+  try {
+    rawBody = await resp.text();
+  } catch {
+    if (resp.ok) {
+      throw new VideoApiError('bad_response', 'Response body could not be read', resp.status, diagnostics);
+    }
+  }
   if (!resp.ok) {
-    throw new VideoApiError('poll_error', `HTTP ${resp.status}`, resp.status);
+    throw new VideoApiError('poll_error', `HTTP ${resp.status}`, resp.status, { ...diagnostics, rawBody });
   }
 
+  if (resp.ok && !rawBody.trim()) {
+    throw new VideoApiError('bad_response', 'Response was not JSON', resp.status, { ...diagnostics, rawBody });
+  }
   let data: any;
   try {
-    data = await resp.json();
+    data = rawBody.trim() ? JSON.parse(rawBody) : null;
   } catch {
-    throw new VideoApiError('bad_response', 'Response was not JSON', resp.status);
+    throw new VideoApiError('bad_response', 'Response was not JSON', resp.status, { ...diagnostics, rawBody });
   }
   const apiStatus = (data?.status || 'pending').toLowerCase();
   const apiProgress = data?.progress ?? 0;
@@ -260,7 +341,7 @@ export async function checkVideoStatus(
       || null;
   }
 
-  return { status: apiStatus, progress: apiProgress, videoUrl };
+  return { status: apiStatus, progress: apiProgress, videoUrl, httpStatus: resp.status, rawBody };
 }
 
 /**
@@ -285,9 +366,22 @@ export async function downloadVideoBlob(
 ): Promise<Blob> {
   let lastStatus = 0;
   let retryStatus = 0;
-  const rememberStatus = (status: number) => {
-    lastStatus = status;
-    if ([429, 502, 503, 504].includes(status) && !retryStatus) retryStatus = status;
+  let lastDiagnostics: VideoApiErrorDiagnostics = { endpoint: `GET ${videoUrl}` };
+  let retryDiagnostics: VideoApiErrorDiagnostics | null = null;
+  const rememberResponse = async (resp: Response, endpoint: string) => {
+    lastStatus = resp.status;
+    const diagnostics: VideoApiErrorDiagnostics = {
+      endpoint,
+      rawBody: await resp.text().catch(() => ''),
+      timestamp: new Date().toISOString(),
+    };
+    lastDiagnostics = diagnostics;
+    if ([429, 502, 503, 504].includes(resp.status)) {
+      if (!retryStatus) retryStatus = resp.status;
+      // Keep status and body paired even when the two download strategies
+      // return different failures.
+      if (resp.status === retryStatus) retryDiagnostics = diagnostics;
+    }
   };
 
   // 方案1：通过 Cloudflare Pages Function 代理下载（生产环境可用）
@@ -298,10 +392,10 @@ export async function downloadVideoBlob(
       const blob = await resp.blob();
       if (blob.size > 0) return blob;
     } else {
-      rememberStatus(resp.status);
+      await rememberResponse(resp, 'GET /api/video-download');
     }
   } catch {
-    if (signal?.aborted) throw new VideoApiError('aborted', 'Cancelled');
+    if (signal?.aborted) throw new VideoApiError('aborted', 'Cancelled', 0, lastDiagnostics);
     // 代理不可用（本地 dev 无 Pages Function），降级
   }
 
@@ -312,10 +406,10 @@ export async function downloadVideoBlob(
       const blob = await resp.blob();
       if (blob.size > 0) return blob;
     } else {
-      rememberStatus(resp.status);
+      await rememberResponse(resp, `GET ${videoUrl}`);
     }
   } catch {
-    if (signal?.aborted) throw new VideoApiError('aborted', 'Cancelled');
+    if (signal?.aborted) throw new VideoApiError('aborted', 'Cancelled', 0, lastDiagnostics);
     // CORS 拦截，继续降级
   }
 
@@ -324,6 +418,7 @@ export async function downloadVideoBlob(
     'download_error',
     'Video download failed (CORS). In production ensure the Cloudflare Pages Function is deployed; for local dev set NEXT_PUBLIC_VIDEO_PROXY in .env.local or download manually.',
     retryStatus || lastStatus,
+    retryStatus && retryDiagnostics ? retryDiagnostics : lastDiagnostics,
   );
 }
 
