@@ -203,6 +203,29 @@ export async function readFileAsBytes(fileName: string): Promise<Uint8Array> {
   return data as Uint8Array;
 }
 
+/**
+ * Extract a PNG frame near the end of a clip for keyframe continuity.
+ * The caller owns the virtual input/output files and should delete them after use.
+ */
+export async function extractLastFrame(
+  inputName: string,
+  outputName: string = 'pipeline_last_frame.png',
+): Promise<Blob> {
+  const ffmpeg = await loadFFmpeg();
+  await ffmpeg.exec([
+    '-sseof', '-0.5',
+    '-i', inputName,
+    '-frames:v', '1',
+    '-update', '1',
+    '-y',
+    outputName,
+  ]);
+  const data = await readFileAsBytes(outputName);
+  const bytes = new Uint8Array(data.byteLength);
+  bytes.set(data);
+  return new Blob([bytes], { type: 'image/png' });
+}
+
 /** 从 ffmpeg FS 读取文件为 Blob URL */
 export async function readFileAsBlobURL(fileName: string, mimeType: string = 'video/mp4'): Promise<string> {
   const data = await readFileAsBytes(fileName);

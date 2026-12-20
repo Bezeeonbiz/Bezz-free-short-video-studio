@@ -552,6 +552,17 @@ describe('VideoPanel · 快速重试模式', () => {
     expect(screen.getByRole('button', { name: 'video.fastRetryStart' })).toBeInTheDocument();
   });
 
+  it('卸载后不再继续自动提交', async () => {
+    const spy = apiFetch(() => json({ error: { code: 'video_queue_full' } }, 503));
+    const view = render(<VideoPanel apiKey="sk-1" />);
+    typePrompt('队列满');
+    generate();
+    await settle();
+    view.unmount();
+    await settle(30000);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
   it('已开自动时连续 2 次忙信号自动连打（间隔 = 60s / x）', async () => {
     localStorage.setItem('agnes_fast_retry', JSON.stringify({ auto: true, perMinute: 60, minutes: 1 }));
     const spy = apiFetch((n) =>

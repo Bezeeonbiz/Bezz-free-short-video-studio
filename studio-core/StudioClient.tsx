@@ -25,6 +25,7 @@ import VideoPreview from './components/VideoPreview';
 import LogPanel from './components/LogPanel';
 import WaitingNotice from './components/WaitingNotice';
 import FastRetryControl from './components/FastRetryControl';
+import ScriptStudioPanel from './components/ScriptStudioPanel';
 import {
   DEFAULT_FAST_RETRY_SETTINGS,
   loadFastRetrySettings,
@@ -167,6 +168,7 @@ export default function StudioClient({
   const apiKey = apiKeyProp ?? laneApiKey(localApiKey.apiKey, lane);
   const hasKey = hasKeyProp ?? (lane === 'infistar' ? !!apiKey : localApiKey.hasKey);
 
+  const [studioMode, setStudioMode] = useState<'creative' | 'script'>('creative');
   const [phase, setPhase] = useState<StudioPhase>('idle');
   const [errorMsg, setErrorMsg] = useState('');
   const [idea, setIdea] = useState('');
@@ -715,6 +717,32 @@ export default function StudioClient({
 
   return (
     <div className="space-y-6">
+      <div className="flex gap-1 rounded-xl border border-rule bg-paper-2 p-1" role="tablist" aria-label="Studio workflow mode">
+        <button
+          type="button"
+          role="tab"
+          id="studio-mode-creative"
+          aria-selected={studioMode === 'creative'}
+          aria-controls="studio-mode-panel-creative"
+          onClick={() => setStudioMode('creative')}
+          className={`flex-1 rounded-lg px-3 py-2 text-xs font-medium sm:text-sm ${studioMode === 'creative' ? 'bg-paper-3 text-ink shadow-sm' : 'text-muted hover:text-ink-2'}`}
+        >
+          Multi-shot Studio
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="studio-mode-script"
+          aria-selected={studioMode === 'script'}
+          aria-controls="studio-mode-panel-script"
+          onClick={() => setStudioMode('script')}
+          className={`flex-1 rounded-lg px-3 py-2 text-xs font-medium sm:text-sm ${studioMode === 'script' ? 'bg-paper-3 text-ink shadow-sm' : 'text-muted hover:text-ink-2'}`}
+        >
+          Script Pipeline
+        </button>
+      </div>
+
+      <div id="studio-mode-panel-creative" role="tabpanel" aria-labelledby="studio-mode-creative" hidden={studioMode === 'script'} className="space-y-6">
       <div className="text-center mb-6">
         <h2 className="text-2xl sm:text-3xl font-semibold text-ink tracking-tight">
           {t('title')}
@@ -872,6 +900,20 @@ export default function StudioClient({
 
           {/* 日志面板：除 idle 外常驻展示 */}
           {phase !== 'idle' && <LogPanel />}
+      </div>
+      </div>
+
+      <div id="studio-mode-panel-script" role="tabpanel" aria-labelledby="studio-mode-script" hidden={studioMode === 'creative'}>
+        <ScriptStudioPanel
+          agnesApiKey={localApiKey.apiKey}
+          onAgnesApiKeyChange={(key) => {
+            if (key) localApiKey.saveKey(key);
+            else localApiKey.clearKey();
+          }}
+          domain={domain}
+          onDomainChange={handleDomainChange}
+          onFirstSuccess={onFirstSuccess}
+        />
       </div>
     </div>
   );

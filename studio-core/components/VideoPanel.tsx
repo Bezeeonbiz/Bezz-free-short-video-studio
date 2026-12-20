@@ -345,6 +345,9 @@ export default function TextToVideo({ apiKey, onFirstSuccess }: Readonly<{ apiKe
 
   useEffect(() => {
     return () => {
+      // Resolving a pending sleep must not let the old recursive loop submit
+      // again after this panel has unmounted.
+      abortRef.current = true;
       stopPolling();
       clearSleep();
     };
