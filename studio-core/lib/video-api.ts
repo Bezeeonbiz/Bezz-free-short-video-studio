@@ -11,7 +11,8 @@
 //   前端 fetch 下载会被浏览器拦截。因此 downloadVideoBlob 改用
 //   <video> + captureStream + MediaRecorder 录制为 blob（不受 CORS 限制）。
 
-import type { StudioRatio } from '../types';
+import type { VideoMode, VideoRatio } from './demo-types';
+import { buildVideoSubmitPayload } from './submit-payload';
 import { DEFAULT_STUDIO_VIDEO_MODEL, type StudioVideoModelId } from './video-models';
 import { fetchWithDomainFailback } from './api-domains';
 import { infistarBase, usesInfistar } from './lanes';
@@ -49,61 +50,59 @@ function isBusyRailError(e: unknown): e is VideoApiError {
   return e instanceof VideoApiError && (e.code === 'queue_full' || e.code === 'rate_limited');
 }
 
+export interface VideoSubmissionOptions {
+  /** Force a lane when a workflow needs Agnes even if the global provider is Infistar. */
+  lane?: 'agnes' | 'infistar';
+  /** Agnes reference mode is named `image` in the shared payload builder. */
+  mode?: VideoMode;
+  referenceImages?: readonly string[];
+  firstFrame?: string;
+  lastFrame?: string;
+  signal?: AbortSignal;
+}
+
 /** 单次提交视频生成任务（不含重试） */
 async function submitOnce(
   apiKey: string,
   prompt: string,
-  ratio: StudioRatio,
+  ratio: VideoRatio,
   duration: number = 5,
   model: StudioVideoModelId = DEFAULT_STUDIO_VIDEO_MODEL,
   base: string = 'https://apihub.agnes-ai.com',
+  options: VideoSubmissionOptions = {},
 ): Promise<{ videoId: string }> {
-  // ── 2.5 系列协议：mode / seconds / size / aspect_ratio ──
-  // 固定 720P；不传 width/height/num_frames（旧版 v2.0 参数会返回 400 forbidden field）
-  // 多镜成片恒为 mode=text，keyframe 的 aspect_ratio 约束见 VideoPanel.buildSubmitPayload。
-  // v8.5：按**视频这一类**的供应商判定（文本/图像可能各自不同）
-  const paid = usesInfistar('video');
-  const body: Record<string, unknown> = paid
-    ? {
-      model,
-      prompt: prompt.trim(),
-      duration,
-      resolution: '720p',
-      ratio,
-    }
-    : {
-      model,
-      prompt: prompt.trim(),
-      mode: 'text',
-      seconds: String(duration),
-      size: '720P',
-      aspect_ratio: ratio,
-    };
+  // Use the same payload builder as the single-shot panel. Besides avoiding a
+  // second protocol implementation, this preserves keyframe's deliberate
+  // omission of aspect_ratio and reference mode's images[] field.
+  const paid = options.lane ? options.lane === 'infistar' : usesInfistar('video');
+  const body = buildVideoSubmitPayload({
+    model,
+    prompt,
+    mode: options.mode ?? 'text',
+    ratio,
+    duration: String(duration),
+    refImages: options.referenceImages,
+    firstFrame: options.firstFrame,
+    lastFrame: options.lastFrame,
+    lane: paid ? 'infistar' : 'agnes',
+  });
+  const init: RequestInit = {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify(body),
+    ...(options.signal ? { signal: options.signal } : {}),
+  };
 
   let resp: Response;
   try {
     resp = await (paid
-      ? fetch(`${infistarBase()}${VIDEO_SUBMIT_PATH}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify(body),
-      })
-      : fetchWithDomainFailback(
-        VIDEO_SUBMIT_PATH,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${apiKey}`,
-          },
-          body: JSON.stringify(body),
-        },
-        base,
-      ));
+      ? fetch(`${infistarBase()}${VIDEO_SUBMIT_PATH}`, init)
+      : fetchWithDomainFailback(VIDEO_SUBMIT_PATH, init, base));
   } catch {
+    if (options.signal?.aborted) throw new VideoApiError('aborted', 'Cancelled');
     const code = classifyTransportFailure(browserOnline());
     throw new VideoApiError(code, code);
   }
@@ -132,11 +131,16 @@ async function submitOnce(
 export interface SubmitVideoParams {
   apiKey: string;
   prompt: string;
-  ratio: StudioRatio;
+  ratio: VideoRatio;
   duration: number;
   model: StudioVideoModelId;
   /** API 域名 base（如 https://apihub.agnes-ai.com） */
   base: string;
+  lane?: 'agnes' | 'infistar';
+  mode?: VideoMode;
+  referenceImages?: readonly string[];
+  firstFrame?: string;
+  lastFrame?: string;
   onAttempt?: (attempt: number, delayMs: number) => void;
   signal?: AbortSignal;
 }
@@ -151,6 +155,7 @@ export async function submitVideoWithRetry(
 ): Promise<{ videoId: string }> {
   const {
     apiKey, prompt, ratio, duration, model, base, onAttempt, signal,
+    lane, mode, referenceImages, firstFrame, lastFrame,
   } = params;
   const run: FastRetryRun = { ...EMPTY_FAST_RETRY_RUN };
   let retries = 0;
@@ -158,7 +163,14 @@ export async function submitVideoWithRetry(
   const attemptOnce = async (): Promise<{ videoId: string }> => {
     if (signal?.aborted) throw new VideoApiError('aborted', 'Cancelled');
     try {
-      return await submitOnce(apiKey, prompt, ratio, duration, model, base);
+      return await submitOnce(apiKey, prompt, ratio, duration, model, base, {
+        lane,
+        mode,
+        referenceImages,
+        firstFrame,
+        lastFrame,
+        signal,
+      });
     } catch (e) {
       if (!isBusyRailError(e)) throw e;
       const decision = noteBusyAndDecide(run, loadFastRetrySettings());
@@ -187,6 +199,8 @@ export async function checkVideoStatus(
   base: string = 'https://apihub.agnes-ai.com',
   /** 提交该任务时实际使用的 base（付费档传 infistarBase()）——轮询必须复用它 */
   submitBase: string = '',
+  signal?: AbortSignal,
+  forceAgnes = false,
 ): Promise<{
   status: string;
   progress: number;
@@ -196,7 +210,7 @@ export async function checkVideoStatus(
   // v8.4：付费档只有 REST 端点（GET /v1/videos/{id}），免费档走 Agnes 老网关
   // v8.5：端点风格由**提交时**决定（付费档只有 REST）。若此处读当前配置，
   // 用户在任务运行中切了供应商就会用错误的端点与域名轮询。
-  const paid = submitBase ? submitBase.includes('infistar') : usesInfistar('video');
+  const paid = !forceAgnes && (submitBase ? submitBase.includes('infistar') : usesInfistar('video'));
   const statusPath = paid
     ? `/v1/videos/${encodeURIComponent(videoId)}`
     : `${VIDEO_STATUS_PATH}?video_id=${encodeURIComponent(videoId)}${modelParam}`;
@@ -205,13 +219,15 @@ export async function checkVideoStatus(
     resp = await (paid
       ? fetch(`${submitBase || infistarBase()}${statusPath}`, {
         headers: { Authorization: `Bearer ${apiKey}` },
+        ...(signal ? { signal } : {}),
       })
       : fetchWithDomainFailback(
         statusPath,
-        { headers: { Authorization: `Bearer ${apiKey}` } },
+        { headers: { Authorization: `Bearer ${apiKey}` }, ...(signal ? { signal } : {}) },
         base,
       ));
   } catch {
+    if (signal?.aborted) throw new VideoApiError('aborted', 'Cancelled');
     const code = classifyTransportFailure(browserOnline());
     throw new VideoApiError(code, code);
   }
@@ -267,6 +283,13 @@ export async function downloadVideoBlob(
   signal?: AbortSignal,
   onProgress?: (ratio: number) => void,
 ): Promise<Blob> {
+  let lastStatus = 0;
+  let retryStatus = 0;
+  const rememberStatus = (status: number) => {
+    lastStatus = status;
+    if ([429, 502, 503, 504].includes(status) && !retryStatus) retryStatus = status;
+  };
+
   // 方案1：通过 Cloudflare Pages Function 代理下载（生产环境可用）
   const proxyUrl = `/api/video-download?url=${encodeURIComponent(videoUrl)}`;
   try {
@@ -274,8 +297,11 @@ export async function downloadVideoBlob(
     if (resp.ok) {
       const blob = await resp.blob();
       if (blob.size > 0) return blob;
+    } else {
+      rememberStatus(resp.status);
     }
   } catch {
+    if (signal?.aborted) throw new VideoApiError('aborted', 'Cancelled');
     // 代理不可用（本地 dev 无 Pages Function），降级
   }
 
@@ -285,16 +311,20 @@ export async function downloadVideoBlob(
     if (resp.ok) {
       const blob = await resp.blob();
       if (blob.size > 0) return blob;
+    } else {
+      rememberStatus(resp.status);
     }
   } catch {
+    if (signal?.aborted) throw new VideoApiError('aborted', 'Cancelled');
     // CORS 拦截，继续降级
   }
 
-  // 方案3：所有方案都失败
-    throw new VideoApiError(
-      'download_error',
-      'Video download failed (CORS). In production ensure the Cloudflare Pages Function is deployed; for local dev set NEXT_PUBLIC_VIDEO_PROXY in .env.local or download manually.',
-    );
+  // 保留 transient HTTP status so the pipeline can apply its visible backoff.
+  throw new VideoApiError(
+    'download_error',
+    'Video download failed (CORS). In production ensure the Cloudflare Pages Function is deployed; for local dev set NEXT_PUBLIC_VIDEO_PROXY in .env.local or download manually.',
+    retryStatus || lastStatus,
+  );
 }
 
 /** 轮询 / 重试配置导出（供组件使用），直接由 types 透出 */

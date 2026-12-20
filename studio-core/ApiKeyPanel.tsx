@@ -9,6 +9,7 @@ import step2Image from './assets/api-key/03-create-key.png';
 import step3Image from './assets/api-key/04-paste-key.png';
 
 const STORAGE_KEY = 'agnes_api_key';
+const KEY_CHANGE_EVENT = 'agnes-api-key-change';
 const PLATFORM_URL = 'https://platform.agnes-ai.com';
 const STEPS = [
   { image: step1Image, titleKey: 'apiKey.step1', altKey: 'apiKey.stepAlt1' },
@@ -24,21 +25,50 @@ export function useApiKey() {
   const [hasKey, setHasKey] = useState(false);
 
   useEffect(() => {
-    const saved = typeof window !== 'undefined' ? localStorage.getItem(STORAGE_KEY) || '' : '';
-    setApiKey(saved);
-    setHasKey(!!saved);
+    const sync = (event?: Event) => {
+      let saved = '';
+      if (event instanceof CustomEvent && typeof event.detail?.key === 'string') {
+        saved = event.detail.key;
+      } else if (typeof window !== 'undefined') {
+        try {
+          saved = localStorage.getItem(STORAGE_KEY) || '';
+        } catch {
+          saved = '';
+        }
+      }
+      setApiKey(saved);
+      setHasKey(!!saved);
+    };
+    sync();
+    if (typeof window === 'undefined') return;
+    window.addEventListener(KEY_CHANGE_EVENT, sync);
+    window.addEventListener('storage', sync);
+    return () => {
+      window.removeEventListener(KEY_CHANGE_EVENT, sync);
+      window.removeEventListener('storage', sync);
+    };
   }, []);
 
   const saveKey = useCallback((key: string) => {
-    localStorage.setItem(STORAGE_KEY, key);
+    try {
+      localStorage.setItem(STORAGE_KEY, key);
+    } catch {
+      // Keep the in-memory key usable when storage is blocked.
+    }
     setApiKey(key);
     setHasKey(!!key);
+    window.dispatchEvent(new CustomEvent(KEY_CHANGE_EVENT, { detail: { key } }));
   }, []);
 
   const clearKey = useCallback(() => {
-    localStorage.removeItem(STORAGE_KEY);
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // The in-memory key is still cleared.
+    }
     setApiKey('');
     setHasKey(false);
+    window.dispatchEvent(new CustomEvent(KEY_CHANGE_EVENT, { detail: { key: '' } }));
   }, []);
 
   return { apiKey, hasKey, saveKey, clearKey };
